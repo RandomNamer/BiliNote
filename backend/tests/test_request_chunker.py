@@ -82,6 +82,37 @@ class TestRequestChunker(unittest.TestCase):
         combined = "".join(seg.text for c in chunks for seg in c.segments)
         self.assertEqual(combined, "x" * 25)
 
+    def test_max_images_caps_each_chunk_and_keeps_order(self):
+        segments = [DummySeg(i, i + 1, "s") for i in range(10)]
+        images = [f"img{i:02d}" for i in range(23)]
+        chunker = RequestChunker(build_messages, max_bytes=10_000, size_estimator=size_estimator, max_images=5)
+        chunks = chunker.chunk(segments, images)
+        self.assertEqual(len(chunks), 5)
+        self.assertTrue(all(len(c.image_urls) <= 5 for c in chunks))
+        self.assertEqual([img for c in chunks for img in c.image_urls], images)
+        # 转写也跟着分到每一批里，图片不会和自己那段转写分开
+        self.assertTrue(all(c.segments for c in chunks))
+        self.assertEqual([seg.start for c in chunks for seg in c.segments], list(range(10)))
+
+    def test_images_over_byte_budget_spread_with_transcript(self):
+        # 文字一批就放得下，但加上图片超了：以前图片先塞满第一批，现在按总量均分
+        segments = [DummySeg(i, i + 1, "t" * 10) for i in range(8)]
+        images = ["x" * 30 for _ in range(12)]
+        chunker = RequestChunker(build_messages, max_bytes=120, size_estimator=size_estimator)
+        chunks = chunker.chunk(segments, images)
+        self.assertGreater(len(chunks), 1)
+        for c in chunks:
+            self.assertLessEqual(size_estimator(build_messages(c.segments, c.image_urls)), 120)
+            self.assertTrue(c.segments)
+        self.assertEqual([img for c in chunks for img in c.image_urls], images)
+        self.assertEqual("".join(seg.text for c in chunks for seg in c.segments), "t" * 80)
+
+    def test_images_without_segments(self):
+        images = ["a" * 4, "b" * 4, "c" * 4]
+        chunker = RequestChunker(build_messages, max_bytes=100, size_estimator=size_estimator, max_images=2)
+        chunks = chunker.chunk([], images)
+        self.assertEqual([c.image_urls for c in chunks], [["aaaa", "bbbb"], ["cccc"]])
+
     def test_group_texts_by_budget(self):
         chunker = RequestChunker(build_messages, max_bytes=10, size_estimator=size_estimator)
 

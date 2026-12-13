@@ -143,5 +143,58 @@ class TestUniversalGPTCheckpoint(unittest.TestCase):
                 os.environ["OPENAI_RETRY_ATTEMPTS"] = original_attempts
 
 
+class _SizeLimitedCompletions:
+    """请求里超过 2 张图就回 413，否则回一条带图片数的假回复。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def create(self, **kwargs):
+        content = kwargs["messages"][0]["content"]
+        images = [p for p in content if isinstance(p, dict) and p.get("type") == "image_url"] if isinstance(content, list) else []
+        self.calls.append(len(images))
+        if len(images) > 2:
+            raise Exception("Error code: 413 - {'error': {'type': 'request_too_large', 'message': 'Request exceeds the maximum size'}}")
+        msg = types.SimpleNamespace(content=f"note-{len(images)}")
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+
+class TestUniversalGPTTooLarge(unittest.TestCase):
+    def _gpt(self):
+        client = _DummyClient()
+        client.chat.completions = _SizeLimitedCompletions()
+        return UniversalGPT(client, model="mock-model"), client.chat.completions
+
+    def _source(self):
+        src = types.SimpleNamespace(title="t", tags=None, _format=[], style=None, extras=None)
+        return src
+
+    def test_413_splits_chunk_in_half_and_merges(self):
+        gpt, completions = self._gpt()
+        segs = [types.SimpleNamespace(start=i, end=i + 1, text=f"s{i}") for i in range(4)]
+        images = [f"data:image/jpeg;base64,{i}" for i in range(4)]
+        out = gpt._summarize_payload(segs, images, self._source())
+        # 4 张 → 413；拆成 2+2 各成功；再合并一次（纯文字）
+        self.assertEqual(completions.calls, [4, 2, 2, 0])
+        self.assertEqual(out, "note-0")
+
+    def test_413_gives_up_after_max_splits(self):
+        gpt, completions = self._gpt()
+        gpt._MAX_TOO_LARGE_SPLITS = 1
+        segs = [types.SimpleNamespace(start=0, end=1, text="s")]
+        images = [f"data:image/jpeg;base64,{i}" for i in range(12)]
+        with self.assertRaises(Exception) as ctx:
+            gpt._summarize_payload(segs, images, self._source())
+        self.assertIn("413", str(ctx.exception))
+        self.assertEqual(completions.calls, [12, 6])
+
+    def test_other_errors_are_not_split(self):
+        gpt, _ = self._gpt()
+        gpt.client.chat.completions = _FailingCompletions()
+        gpt._max_retry_attempts = 1
+        with self.assertRaises(Exception):
+            gpt._summarize_payload([], ["a", "b", "c"], self._source())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,10 +9,13 @@ class ChunkPayload:
 
 
 class RequestChunker:
-    def __init__(self, message_builder: Callable, max_bytes: int, size_estimator: Optional[Callable] = None):
+    def __init__(self, message_builder: Callable, max_bytes: int, size_estimator: Optional[Callable] = None,
+                 max_images: Optional[int] = None):
         self.message_builder = message_builder
         self.max_bytes = max_bytes
         self.size_estimator = size_estimator
+        # 每个请求最多带几张图（None/<=0 = 不限）。Anthropic 单请求有图片张数和 32 MB 的上限
+        self.max_images = max_images if max_images and max_images > 0 else None
 
     def estimate(self, messages) -> int:
         if self.size_estimator:
@@ -94,49 +97,56 @@ class RequestChunker:
         if not image_urls:
             return chunks
 
-        if not chunks:
-            chunks = [ChunkPayload(segments=[], image_urls=[])]
+        return self._chunk_with_images(segments, image_urls, len(chunks), **kwargs)
 
-        if not segments:
-            for image in image_urls:
-                appended = False
-                for chunk in chunks[-1:]:
-                    candidate_images = chunk.image_urls + [image]
-                    if self._messages_size(chunk.segments, candidate_images, **kwargs) <= self.max_bytes:
-                        chunk.image_urls = candidate_images
-                        appended = True
-                        break
+    @staticmethod
+    def _split_evenly(items: list, n: int) -> List[list]:
+        """把 items 按顺序切成 n 份，前后份数相差不超过 1（允许空份）。"""
+        size, extra = divmod(len(items), n)
+        out, pos = [], 0
+        for i in range(n):
+            step = size + (1 if i < extra else 0)
+            out.append(items[pos:pos + step])
+            pos += step
+        return out
 
-                if appended:
-                    continue
-
-                if self._messages_size([], [image], **kwargs) > self.max_bytes:
-                    raise ValueError("single image payload exceeds max_bytes")
-                chunks.append(ChunkPayload(segments=[], image_urls=[image]))
-            return chunks
-
-        chunk_count = len(chunks)
+    def _chunk_with_images(self, segments: list, image_urls: list, text_chunks: int, **kwargs) -> List[ChunkPayload]:
+        """图片和文字一起分批：先算出最少要几批（文字预算、图片张数上限、总字节），
+        再把转写和图片都按时间顺序均分到这些批里，保证每批的图片和它对应的那段转写在一起；
+        某一批仍超预算就多分一批重来。"""
         total_images = len(image_urls)
-        for idx, image in enumerate(image_urls):
-            preferred_idx = min(chunk_count - 1, (idx * chunk_count) // total_images)
-            placed = False
-
-            for chunk_idx in range(preferred_idx, len(chunks)):
-                chunk = chunks[chunk_idx]
-                candidate_images = chunk.image_urls + [image]
-                if self._messages_size(chunk.segments, candidate_images, **kwargs) <= self.max_bytes:
-                    chunk.image_urls = candidate_images
-                    placed = True
-                    break
-
-            if placed:
-                continue
-
+        for image in image_urls:
             if self._messages_size([], [image], **kwargs) > self.max_bytes:
                 raise ValueError("single image payload exceeds max_bytes")
-            chunks.append(ChunkPayload(segments=[], image_urls=[image]))
 
-        return chunks
+        image_bytes = sum(len(url) for url in image_urls)
+        text_bytes = self._messages_size(segments, [], **kwargs) if segments else 0
+        needed = max(
+            1,
+            text_chunks,
+            -(-(image_bytes + text_bytes) // self.max_bytes),
+            -(-total_images // self.max_images) if self.max_images else 1,
+        )
+
+        while True:
+            seg_groups = self._split_evenly(segments, needed) if segments else [[] for _ in range(needed)]
+            img_groups = self._split_evenly(image_urls, needed)
+            chunks = [ChunkPayload(segments=s, image_urls=i) for s, i in zip(seg_groups, img_groups) if s or i]
+            fits = all(
+                self._messages_size(c.segments, c.image_urls, **kwargs) <= self.max_bytes
+                and (self.max_images is None or len(c.image_urls) <= self.max_images)
+                for c in chunks
+            )
+            if fits:
+                return chunks
+            if needed >= len(segments) + total_images:
+                # 已经一段/一张一批了还放不下：只可能是超长的单段转写，退回逐段切分
+                break
+            needed += 1
+
+        fallback = self.chunk(segments, [], **kwargs)
+        fallback.extend(ChunkPayload(segments=[], image_urls=[image]) for image in image_urls)
+        return fallback
 
     def group_texts_by_budget(self, texts: List[str], build_messages: Callable, **kwargs) -> List[List[str]]:
         groups: List[List[str]] = []

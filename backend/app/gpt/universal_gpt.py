@@ -23,7 +23,12 @@ class UniversalGPT(GPT):
         self.temperature = temperature
         self.screenshot = False
         self.link = False
-        self.max_request_bytes = int(os.getenv("OPENAI_MAX_REQUEST_BYTES", str(45 * 1024 * 1024)))
+        # 单个请求的字节上限（JSON 序列化后、含 base64 图片）。Anthropic 拒绝超过 32 MB 的请求（413
+        # request_too_large），OpenAI 是 50 MB，所以默认取 30 MB 给协议开销留余量。
+        self.max_request_bytes = int(os.getenv("OPENAI_MAX_REQUEST_BYTES", str(30_000_000)))
+        # 单个请求最多带几张图（视频理解的网格图）。Claude 每个请求最多 100 张，图多了上下文也会超；
+        # <=0 表示不限。
+        self.max_images_per_request = int(os.getenv("OPENAI_MAX_IMAGES_PER_REQUEST", "50"))
         self.checkpoint_dir = Path(os.getenv("NOTE_OUTPUT_DIR", "note_results"))
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         # 初始化时缓存重试配置，避免每次请求重复读取环境变量
@@ -108,6 +113,7 @@ class UniversalGPT(GPT):
             "model": self.model,
             "temperature": self.temperature,
             "max_request_bytes": self.max_request_bytes,
+            "max_images_per_request": self.max_images_per_request,
             "title": source.title,
             "tags": source.tags,
             "format": source._format,
@@ -164,6 +170,12 @@ class UniversalGPT(GPT):
             or "预扣费额度失败" in raw
             or "insufficient quota" in raw.lower()
         )
+
+    @staticmethod
+    def _is_request_too_large_error(exc: Exception) -> bool:
+        raw = str(exc).lower()
+        status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+        return status == 413 or "error code: 413" in raw or "request_too_large" in raw
 
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
@@ -272,6 +284,38 @@ class UniversalGPT(GPT):
 
         return current_partials[0]
 
+    _MAX_TOO_LARGE_SPLITS = 3
+
+    def _summarize_payload(self, segments: list, image_urls: list, source: GPTSource, depth: int = 0) -> str:
+        """总结一批内容。服务端仍报 413（估算偏小、上限变了）时把这一批对半拆开分别总结，
+        最多拆 3 层；拆过的再合并成一份，所以每批对外仍只产出一份笔记（断点续跑按批计数）。"""
+        messages = self.create_messages(
+            segments,
+            title=source.title,
+            tags=source.tags,
+            video_img_urls=image_urls,
+            _format=source._format,
+            style=source.style,
+            extras=source.extras
+        )
+        try:
+            response = self._chat_completion_create(messages)
+            return response.choices[0].message.content.strip()
+        except Exception as exc:
+            if depth >= self._MAX_TOO_LARGE_SPLITS or not self._is_request_too_large_error(exc):
+                raise
+            seg_half, img_half = len(segments) // 2, len(image_urls) // 2
+            halves = [(segments[:seg_half], image_urls[:img_half]), (segments[seg_half:], image_urls[img_half:])]
+            halves = [h for h in halves if h[0] or h[1]]
+            if len(halves) < 2:
+                raise
+            print(f"[universal_gpt] 请求过大（413），拆成两半重试："
+                  f"{len(segments)} 段 / {len(image_urls)} 张图，第 {depth + 1} 层")
+            pieces = [self._summarize_payload(s, i, source, depth + 1) for s, i in halves]
+            if depth > 0:
+                return "\n\n---\n\n".join(pieces)
+            return self._merge_partials(pieces, None, None)
+
     def summarize(self, source: GPTSource) -> str:
         self.screenshot = source.screenshot
         self.link = source.link
@@ -282,7 +326,8 @@ class UniversalGPT(GPT):
         def message_builder(segments, image_urls, **kwargs):
             return self.create_messages(segments, video_img_urls=image_urls, **kwargs)
 
-        chunker = RequestChunker(message_builder, self.max_request_bytes, self._estimate_messages_bytes)
+        chunker = RequestChunker(message_builder, self.max_request_bytes, self._estimate_messages_bytes,
+                                 max_images=self.max_images_per_request)
 
         try:
             chunks = chunker.chunk(
@@ -314,24 +359,20 @@ class UniversalGPT(GPT):
         if len(partials) > len(chunks):
             partials = []
 
+        if len(chunks) > 1:
+            print(f"[universal_gpt] 内容分 {len(chunks)} 批请求（每批图片数 "
+                  f"{[len(c.image_urls) for c in chunks]}，上限 {self.max_request_bytes} 字节 / "
+                  f"{self.max_images_per_request} 张）")
+
         for chunk in chunks[len(partials):]:
-            messages = self.create_messages(
-                chunk.segments,
-                title=source.title,
-                tags=source.tags,
-                video_img_urls=chunk.image_urls,
-                _format=source._format,
-                style=source.style,
-                extras=source.extras
-            )
             try:
-                response = self._chat_completion_create(messages)
+                partial = self._summarize_payload(chunk.segments, chunk.image_urls, source)
             except Exception as exc:
                 if checkpoint_key and source_signature:
                     self._save_checkpoint(checkpoint_key, source_signature, partials, "summarize")
                 raise
 
-            partials.append(response.choices[0].message.content.strip())
+            partials.append(partial)
             if checkpoint_key and source_signature:
                 self._save_checkpoint(checkpoint_key, source_signature, partials, "summarize")
 
