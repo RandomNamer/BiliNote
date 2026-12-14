@@ -43,6 +43,16 @@ def _create(gpt, **kwargs):
         logger.info(f"Chat: model {gpt.model} rejects temperature, retrying with the default")
         return gpt.client.chat.completions.create(model=gpt.model, **kwargs)
 
+def _add_usage(total: dict, response) -> None:
+    """累加每次模型调用的 token 用量（被拒绝的 temperature 请求不计费，也不在这里）。"""
+    u = getattr(response, "usage", None)
+    if not u:
+        return
+    total["calls"] = total.get("calls", 0) + 1
+    total["prompt_tokens"] = total.get("prompt_tokens", 0) + (getattr(u, "prompt_tokens", 0) or 0)
+    total["completion_tokens"] = total.get("completion_tokens", 0) + (getattr(u, "completion_tokens", 0) or 0)
+
+
 def _build_context(chunks: list[dict]) -> str:
     """将检索到的片段拼接为上下文文本。"""
     parts = []
@@ -127,15 +137,17 @@ def chat(
     logger.info(f"Chat: task_id={task_id}, model={model_name}")
 
     # 4. Tool calling 循环（最多 3 轮）
+    usage: dict = {}
     max_rounds = 3
     for round_i in range(max_rounds):
         response = _create(gpt, messages=messages, tools=TOOLS)
+        _add_usage(usage, response)
 
         msg = response.choices[0].message
 
         # 没有工具调用，直接返回
         if not msg.tool_calls:
-            return {"answer": msg.content or "", "sources": sources}
+            return {"answer": msg.content or "", "sources": sources, "usage": usage}
 
         # 处理工具调用
         messages.append(msg)
@@ -159,5 +171,6 @@ def chat(
 
     # 超过最大轮次，做最后一次不带 tools 的调用
     response = _create(gpt, messages=messages)
+    _add_usage(usage, response)
 
-    return {"answer": response.choices[0].message.content or "", "sources": sources}
+    return {"answer": response.choices[0].message.content or "", "sources": sources, "usage": usage}

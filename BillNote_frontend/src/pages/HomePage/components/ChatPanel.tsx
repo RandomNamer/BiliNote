@@ -8,7 +8,16 @@ import { Loader2, Trash2, ChevronDown, ChevronUp, BookOpen, UserRound, Bot, Maxi
 import { toast } from 'react-hot-toast'
 import { useChatStore } from '@/store/chatStore'
 import { useTaskStore } from '@/store/taskStore'
-import { askQuestion, getChatStatus, indexTask, type ChatSource, type IndexStatus } from '@/services/chat'
+import {
+  askQuestion,
+  clearChatHistory,
+  getChatHistory,
+  getChatStatus,
+  indexTask,
+  type ChatSource,
+  type IndexStatus,
+  type StoredChatMessage,
+} from '@/services/chat'
 
 type ChatMode = 'half' | 'full'
 
@@ -55,7 +64,10 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
 
   const messages = useChatStore(state => state.chatHistory[taskId]) ?? []
   const addMessage = useChatStore(state => state.addMessage)
+  const setMessages = useChatStore(state => state.setMessages)
   const clearChat = useChatStore(state => state.clearChat)
+  // 服务端还有回答在生成（例如上次提问时连接断了），或者本页刚发出的请求还在等
+  const hasPending = messages.some(m => m.status === 'pending')
 
   const currentTaskId = useTaskStore(state => state.currentTaskId)
   const tasks = useTaskStore(state => state.tasks)
@@ -63,6 +75,40 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
     () => tasks.find(t => t.id === currentTaskId) ?? null,
     [tasks, currentTaskId],
   )
+
+  // 问答记录以服务端为准：打开笔记、页面重新回到前台时拉一次。服务端没有记录而本地有（功能上线前的
+  // 老对话）就保留本地的，下次提问时会一并存到服务端。
+  const syncHistory = useCallback(async () => {
+    if (!taskId) return
+    try {
+      const server: StoredChatMessage[] = await getChatHistory(taskId)
+      const local = useChatStore.getState().chatHistory[taskId] ?? []
+      if (server.length > 0 || local.length === 0) {
+        setMessages(
+          taskId,
+          server.map(m => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            sources: m.sources,
+            status: m.status,
+            error: m.error,
+          })),
+        )
+      }
+    } catch {
+      // 拉不到就先显示本地缓存
+    }
+  }, [taskId, setMessages])
+
+  useEffect(() => {
+    syncHistory()
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') syncHistory()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [syncHistory])
 
   // 检查索引状态，未索引时自动触发，indexing 时轮询
   useEffect(() => {
@@ -101,7 +147,7 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
   const handleSend = useCallback(
     async (value: string) => {
       const question = value.trim()
-      if (!question || loading) return
+      if (!question || loading || hasPending) return
 
       const providerId = currentTask?.formData?.provider_id
       const modelName = currentTask?.formData?.model_name
@@ -115,41 +161,46 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
       setLoading(true)
 
       try {
-        const history = messages.map(m => ({ role: m.role, content: m.content }))
-        const res = await askQuestion({
+        const history = messages
+          .filter(m => (m.status ?? 'done') === 'done')
+          .map(m => ({ role: m.role, content: m.content }))
+        await askQuestion({
           task_id: taskId,
           question,
           history,
           provider_id: providerId,
           model_name: modelName,
         })
-        addMessage(taskId, {
-          role: 'assistant',
-          content: res.answer,
-          sources: res.sources,
-        })
-      } catch {
-        toast.error('问答请求失败')
+      } catch (e: any) {
+        // 回答失败会作为一条 failed 消息出现在记录里；连接断了的话回答仍在服务端生成，回来刷新即可
+        if (e?.code === -1) toast('连接断了，回答仍在后台生成，稍后刷新查看')
       } finally {
         setLoading(false)
+        await syncHistory()
       }
     },
-    [loading, taskId, currentTask, messages, addMessage],
+    [loading, hasPending, taskId, currentTask, messages, addMessage, syncHistory],
   )
 
   // 转换为 Bubble.List 的数据格式
   const bubbleItems = useMemo(() => {
     const items = messages.map((msg, i) => ({
-      key: `msg-${i}`,
+      key: msg.id ?? `msg-${i}`,
       role: msg.role === 'user' ? ('user' as const) : ('ai' as const),
-      content: msg.content,
+      content:
+        msg.status === 'pending'
+          ? '回答生成中…（在后台进行，离开页面也不会中断，回来刷新即可看到）'
+          : msg.status === 'failed'
+            ? `回答失败：${msg.error ?? '未知错误'}`
+            : msg.content,
+      loading: msg.status === 'pending' && loading,
       footer:
         msg.role === 'assistant' && msg.sources ? (
           <SourceBadges sources={msg.sources} />
         ) : undefined,
     }))
 
-    if (loading) {
+    if (loading && !messages.some(m => m.status === 'pending')) {
       items.push({
         key: 'loading',
         role: 'ai' as const,
@@ -253,7 +304,15 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
               variant="ghost"
               size="sm"
               className="h-7 px-2 text-neutral-400 hover:text-red-500"
-              onClick={() => clearChat(taskId)}
+              disabled={hasPending}
+              onClick={async () => {
+                try {
+                  await clearChatHistory(taskId)
+                  clearChat(taskId)
+                } catch {
+                  // 拦截器已提示
+                }
+              }}
             >
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
@@ -285,7 +344,7 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
           value={input}
           onChange={setInput}
           onSubmit={handleSend}
-          loading={loading}
+          loading={loading || hasPending}
           placeholder="输入你的问题..."
         />
       </div>
